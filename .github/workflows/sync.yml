@@ -1,40 +1,81 @@
 name: Upstream Sync
 
-permissions:
-  contents: write
-
 on:
   schedule:
-    - cron: "0 0 * * *" # every day
+    - cron: '23 3 * * *'
   workflow_dispatch:
+  # Exercise this check on its review branch without pushing to main.
+  push:
+    branches: ['maintenance/upstream-review']
+    paths: ['.github/workflows/sync.yml']
+
+permissions:
+  contents: read
 
 jobs:
-  sync_latest_from_upstream:
-    name: Sync latest commits from upstream repo
+  compare:
+    name: Check upstream changes (read only)
     runs-on: ubuntu-latest
-    if: ${{ github.event.repository.fork }}
-
+    timeout-minutes: 5
     steps:
-      # Step 1: run a standard checkout action
-      - name: Checkout target repo
-        uses: actions/checkout@v3
-
-      # Step 2: run the sync action
-      - name: Sync upstream changes
-        id: sync
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: cmliu/WorkerVless2sub
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.GITHUB_TOKEN }} # automatically generated, no need to set
-
-          # Set test_mode true to run tests instead of the true action!!
-          test_mode: false
-
-      - name: Sync check
-        if: failure()
+      - name: Compare Git trees without checking out or executing upstream code
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
         run: |
-          echo "[Error] 由于上游仓库的 workflow 文件变更，导致 GitHub 自动暂停了本次自动更新，你需要手动 Sync Fork 一次，详细教程请查看项目README.md "
-          echo "[Error] Due to a change in the workflow file of the upstream repository, GitHub has automatically suspended the scheduled automatic update. You need to manually sync your fork. Please refer to the project README.md for instructions. "
-          exit 1
+          import json
+          import os
+          import re
+          import subprocess
+
+          upstream = "cmliu/WorkerVless2sub"
+          # Exact tree match for the initial import. Advance only after review.
+          baseline = "d38098cfd4ed121ea9ffcc6618ce8c366faf2e62"
+
+          def api(repo, path):
+              return json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/{path}"], timeout=40
+              ))
+
+          def tree(repo, sha):
+              result = api(repo, f"git/trees/{sha}?recursive=1")
+              if result["truncated"] or result["sha"] != sha:
+                  raise RuntimeError("Cannot verify the complete tree")
+              return {x["path"]: (x["mode"], x["sha"])
+                      for x in result["tree"] if x["type"] != "tree"}
+
+          head = api(upstream, "branches/main")["commit"]["sha"]
+          if not re.fullmatch("[0-9a-f]{40}", head):
+              raise ValueError("Invalid upstream revision")
+          local = tree(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
+          old = tree(upstream, baseline)
+          new = tree(upstream, head)
+          report = [
+              "## Upstream review",
+              f"Local commit `{os.environ['GITHUB_SHA']}`",
+              f"[Upstream changes](https://github.com/{upstream}/compare/{baseline}...{head})",
+              f"Upstream main `{head}`",
+              "Report only. No files are imported or deployed.",
+              "",
+          ]
+          pending = 0
+          for path in sorted(old.keys() | new.keys() | local.keys()):
+              if new.get(path) == local.get(path):
+                  continue
+              if old.get(path) == new.get(path):
+                  status = "Local only, preserve"
+              else:
+                  pending += 1
+                  if old.get(path) != local.get(path):
+                      status = "Both sides changed, manual review"
+                  elif path == "_worker.js":
+                      status = "Worker change, manual code review"
+                  else:
+                      status = "Upstream change, keep local until reviewed"
+              # Do not emit untrusted markup, workflow commands or file contents.
+              label = path if re.fullmatch(r"[A-Za-z0-9_./-]{1,180}", path) else "(see comparison)"
+              report.append(f"- `{label}` — {status}")
+          report.append(f"\n**Pending upstream differences: {pending}**")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write("\n\n".join(report) + "\n")
+          print(f"Pending upstream differences: {pending}")
